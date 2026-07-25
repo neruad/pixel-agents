@@ -3,16 +3,19 @@
  *
  * HOOKS MODE (preferred): Claude Code Hooks API delivers instant, reliable events
  * for session lifecycle (SessionStart, SessionEnd, Stop, PermissionRequest, etc.).
- * When hooks work, heuristic scanners and timers are suppressed. The hookDelivered
- * flag per agent and hooksEnabledRef globally control the switch.
+ * When hooks work, per-agent heuristic timers and terminal adoption scans are
+ * suppressed. The hookDelivered flag per agent and hooksEnabledRef globally
+ * control the switch.
  *
  * HEURISTIC MODE (fallback): For environments without hooks (other providers,
  * hooks disabled, older Claude versions). Uses:
  * - Per-agent 500ms JSONL polling for tool activity and /clear detection
  * - 1s main scanner for terminal adoption
- * - 3s external scanner for external session detection
  * - 30s stale check for orphaned external agents
  * - Multiple dismissal systems to prevent re-adoption races
+ *
+ * EXTERNAL SESSION DISCOVERY: The 3s external scanner runs in both hooks and
+ * heuristic modes because not every JSONL producer emits Claude Code hooks.
  *
  * JSONL POLLING (always active): readNewLines + processTranscriptLine run in both
  * modes. They provide tool content (status text, animations) that hooks don't carry.
@@ -39,6 +42,7 @@ import {
   PROJECT_SCAN_INTERVAL_MS,
 } from './constants.js';
 import type { DismissalTracker } from './dismissalTracker.js';
+import { pathsMatch } from './pathKey.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
@@ -53,7 +57,10 @@ export function setDismissalTracker(tracker: DismissalTracker): void {
   dismissalTracker = tracker;
 }
 
-/** Get the active DismissalTracker (for PixelAgentsViewProvider direct access). */
+/** Get the active DismissalTracker (for PixelAgentsViewProvider direct access).
+ *
+ * @public
+ */
 export function getDismissalTracker(): DismissalTracker | null {
   return dismissalTracker;
 }
@@ -141,7 +148,7 @@ export function startFileWatching(
           if (dismissalTracker!.isDismissed(file)) continue;
           let tracked = false;
           for (const a of agents.values()) {
-            if (a.jsonlFile === file) {
+            if (pathsMatch(a.jsonlFile, file)) {
               tracked = true;
               break;
             }
@@ -242,9 +249,8 @@ const trackedProjectDirs = new Set<string>();
 export function isTrackedProjectDir(dir: string): boolean {
   if (trackedProjectDirs.has(dir)) return true;
   // Case-insensitive fallback for Windows (drive letter casing: c:\ vs C:\)
-  const resolved = path.resolve(dir).toLowerCase();
   for (const tracked of trackedProjectDirs) {
-    if (path.resolve(tracked).toLowerCase() === resolved) return true;
+    if (pathsMatch(tracked, dir)) return true;
   }
   return false;
 }
@@ -629,7 +635,7 @@ export function scanForTeammateFiles(
     // Also check if any existing agent already tracks this file
     let alreadyTracked = false;
     for (const a of agents.values()) {
-      if (a.jsonlFile === file) {
+      if (pathsMatch(a.jsonlFile, file)) {
         alreadyTracked = true;
         break;
       }
@@ -972,7 +978,7 @@ export function adoptExternalSessionFromHook(
     // File-based provider (Claude, Codex): adopt with JSONL file watching
     // Guard: don't adopt if file is already tracked by an agent
     for (const agent of agents.values()) {
-      if (agent.jsonlFile === transcriptPath) return;
+      if (pathsMatch(agent.jsonlFile, transcriptPath)) return;
     }
     // Don't check knownJsonlFiles here -- hooks confirmed this is a real session,
     // and seeded files at startup are in knownJsonlFiles but may become active later.
@@ -998,7 +1004,7 @@ export function adoptExternalSessionFromHook(
       folderName,
     );
 
-    const adoptedAgent = [...agents.values()].find((a) => a.jsonlFile === transcriptPath);
+    const adoptedAgent = [...agents.values()].find((a) => pathsMatch(a.jsonlFile, transcriptPath));
     if (adoptedAgent && debug) {
       console.log(
         `[Pixel Agents] Hook: Agent ${adoptedAgent.id} - detected external session ${path.basename(transcriptPath)}${adoptedAgent.folderName ? ` (${adoptedAgent.folderName})` : ''}`,
@@ -1156,27 +1162,24 @@ export function startExternalSessionScanning(
 
   persistAgents: () => void,
   watchAllSessionsRef?: { current: boolean },
-  hooksEnabledRef?: { current: boolean },
+  _hooksEnabledRef?: { current: boolean },
 ): ReturnType<typeof setInterval> {
   return setInterval(() => {
-    // When hooks are active, SessionStart handles workspace session detection.
-    // Only skip workspace scanning; global scanning (Watch All) still needed
-    // because hooks can't detect already-running sessions from other projects.
-    if (!hooksEnabledRef?.current) {
-      // Scan all tracked project dirs (heuristic fallback)
-      for (const dir of trackedProjectDirs) {
-        scanExternalDir(
-          dir,
-          knownJsonlFiles,
-          nextAgentIdRef,
-          agents,
-          fileWatchers,
-          pollingTimers,
-          waitingTimers,
-          permissionTimers,
-          persistAgents,
-        );
-      }
+    // Scan all tracked project dirs in both hooks and heuristic modes. Hooks are
+    // a fast path for producers that emit hook events; polling remains the
+    // discovery path for workspace JSONL sessions created without hooks.
+    for (const dir of trackedProjectDirs) {
+      scanExternalDir(
+        dir,
+        knownJsonlFiles,
+        nextAgentIdRef,
+        agents,
+        fileWatchers,
+        pollingTimers,
+        waitingTimers,
+        permissionTimers,
+        persistAgents,
+      );
     }
     // If "Watch All Sessions" is ON, also scan all global project dirs
     if (watchAllSessionsRef?.current) {
@@ -1224,7 +1227,7 @@ export function scanExternalDir(
   // and agentManager will detect and reassign it. Prevents the scanner from
   // stealing the file as a new external agent.
   const hasOrphanedInternal = [...agents.values()].some((a) => {
-    if (a.isExternal || a.projectDir !== projectDir) return false;
+    if (a.isExternal || !pathsMatch(a.projectDir, projectDir)) return false;
     try {
       fs.statSync(a.jsonlFile);
       return false;
@@ -1233,6 +1236,14 @@ export function scanExternalDir(
     }
   });
   if (hasOrphanedInternal) return;
+
+  // SessionEnd(clear/resume) marks the current agent pending before SessionStart
+  // reassigns it. Do not let the external scanner steal the replacement file in
+  // that brief window.
+  const hasPendingReassignment = [...agents.values()].some(
+    (agent) => agent.pendingClear && pathsMatch(agent.projectDir, projectDir),
+  );
+  if (hasPendingReassignment) return;
 
   for (const file of files) {
     // --resume detection: seeded files whose mtime changed have new data.
@@ -1270,10 +1281,9 @@ export function scanExternalDir(
     // Check if already tracked by an agent (normalize paths for comparison).
     // This prevents the external scanner from adopting /clear files (already
     // reassigned to a terminal agent) while allowing untracked files through.
-    const normalizedFile = path.resolve(file);
     let tracked = false;
     for (const agent of agents.values()) {
-      if (path.resolve(agent.jsonlFile) === normalizedFile) {
+      if (pathsMatch(agent.jsonlFile, file)) {
         tracked = true;
         break;
       }
@@ -1361,7 +1371,7 @@ function scanGlobalProjectDirs(
   const now = Date.now();
   for (const dirPath of projectDirs) {
     // Skip directories already tracked by workspace scanning
-    if (trackedProjectDirs.has(dirPath)) continue;
+    if (isTrackedProjectDir(dirPath)) continue;
 
     let files: string[];
     try {
@@ -1377,7 +1387,7 @@ function scanGlobalProjectDirs(
       if (knownJsonlFiles.has(file)) continue;
       let tracked = false;
       for (const agent of agents.values()) {
-        if (agent.jsonlFile === file) {
+        if (pathsMatch(agent.jsonlFile, file)) {
           tracked = true;
           break;
         }
